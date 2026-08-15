@@ -15,8 +15,12 @@ extern "C" {
 
 #ifdef _WIN32
 // On Windows, GL/gl.h requires windows.h to be included first for WINGDIAPI/APIENTRY macros
+// NOMINMAX prevents windows.h from defining min/max macros that conflict with std::min/std::max
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
 #include <windows.h>
 #include <GL/gl.h>
