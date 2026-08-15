@@ -1,0 +1,145 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SDL2_VER: 2.30.10
+
+jobs:
+  build-windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: win-deps-SDL2-${{ env.SDL2_VER }}-btbn-latest
+
+      - name: Fetch SDL2
+        shell: pwsh
+        run: |
+          if (-not (Test-Path deps)) { New-Item -ItemType Directory -Force -Path deps | Out-Null }
+          if (-not (Test-Path "deps/SDL2-$env:SDL2_VER")) {
+            curl.exe -L --retry 4 --retry-delay 5 -o deps/sdl2.zip `
+              "https://github.com/libsdl-org/SDL/releases/download/release-$env:SDL2_VER/SDL2-devel-$env:SDL2_VER-VC.zip"
+            if ($LASTEXITCODE -ne 0) { throw "SDL2 download failed" }
+            tar -C deps -xf deps/sdl2.zip
+          }
+
+      - name: Fetch FFmpeg
+        shell: pwsh
+        run: |
+          if (-not (Test-Path deps)) { New-Item -ItemType Directory -Force -Path deps | Out-Null }
+          if (-not (Test-Path deps/ffmpeg)) {
+            curl.exe -L --retry 4 --retry-delay 5 -o deps/ffmpeg.zip `
+              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg download failed" }
+            tar -C deps -xf deps/ffmpeg.zip
+            Rename-Item (Get-ChildItem deps -Directory | Where-Object Name -like "ffmpeg-*" | Select-Object -First 1).FullName deps/ffmpeg
+          }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DSDL2_DIR="$PWD/deps/SDL2-$env:SDL2_VER/cmake" `
+            -DFFMPEG_ROOT="$PWD/deps/ffmpeg"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/vv-edit.exe dist/
+          Copy-Item "deps/SDL2-$env:SDL2_VER/lib/x64/SDL2.dll" dist/
+          Copy-Item deps/ffmpeg/bin/*.dll dist/
+          Copy-Item -Recurse assets dist/assets
+          Compress-Archive -Path dist/* -DestinationPath vv-editor-windows-x64.zip -Force
+          Get-ChildItem dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vv-editor-windows-x64
+          path: vv-editor-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux x64 (GCC)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libsdl2-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libgl1-mesa-dev pkg-config
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/vv-edit dist/
+          cp -r assets dist/assets
+          cd dist && tar -czf ../vv-editor-linux-x64.tar.gz . && cd ..
+          ls -la dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vv-editor-linux-x64
+          path: vv-editor-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Continuous release
+    needs: [build-windows, build-linux]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vv-editor-windows-x64
+          path: pkg
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vv-editor-linux-x64
+          path: pkg
+
+      - name: Publish continuous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete continuous -y --cleanup-tag 2>/dev/null || true
+          gh release create continuous pkg/*.zip pkg/*.tar.gz \
+            --target "$GITHUB_SHA" \
+            --title "Continuous Build" \
+            --notes "Automated build from commit $GITHUB_SHA. Windows: unzip and run vv-edit.exe. Linux: extract and run ./vv-edit (requires SDL2/FFmpeg runtime libs installed)."
