@@ -123,7 +123,9 @@ void RenderProperties(App& a) {
     }
 
     ImGui::Text("Clip #%d", c->id);
-    if (c->media) {
+    if (c->isText) {
+        ImGui::TextDisabled("Text Clip");
+    } else if (c->media) {
         ImGui::TextDisabled("%s - %s", MediaKindName(c->media->kind), c->media->name.c_str());
         if (c->media->isVideoOrImage() && c->media->width > 0)
             ImGui::TextDisabled("%dx%d", c->media->width, c->media->height);
@@ -144,6 +146,54 @@ void RenderProperties(App& a) {
     };
 
     double frame = 1.0 / std::max(a.project.fps, 1.0);
+
+    // --- Text clip editing ---
+    if (c->isText) {
+        ImGui::Text("Text Content");
+        ImGui::SetNextItemWidth(-1);
+        static char textBuf[4096];
+        std::snprintf(textBuf, sizeof(textBuf), "%s", c->text.c_str());
+        if (ImGui::IsItemActivated()) a.pushUndo();
+        if (ImGui::InputTextMultiline("##text", textBuf, sizeof(textBuf), ImVec2(-1, 80),
+                                      ImGuiInputTextFlags_EnterReturnsTrue)) {
+            c->text = textBuf;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) c->text = textBuf;
+
+        ImGui::Spacing();
+        ImGui::Text("Font Size  %.0fpx", c->fontSize);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::SliderFloat("##fs", &c->fontSize, 12.0f, 200.0f, "%.0f")) {
+            if (ImGui::IsItemActivated()) a.pushUndo();
+        }
+
+        ImGui::Spacing();
+        ImGui::Text("Text Position");
+        const char* posItems[] = {"Center", "Top", "Bottom", "Top Left", "Bottom Left"};
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##pos", &c->textPos, posItems, 5)) {
+            if (ImGui::IsItemActivated()) a.pushUndo();
+        }
+
+        ImGui::Spacing();
+        ImGui::Text("Text Color");
+        ImVec4 tc = ImGui::ColorConvertU32ToFloat4(c->textColor);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::ColorEdit4("##tc", &tc.x, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar)) {
+            c->textColor = ImGui::ColorConvertFloat4ToU32(tc);
+            if (ImGui::IsItemActivated()) a.pushUndo();
+        }
+
+        ImGui::Spacing();
+        ImGui::Text("Background");
+        ImVec4 bc = ImGui::ColorConvertU32ToFloat4(c->bgColor);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::ColorEdit4("##bg", &bc.x, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar)) {
+            c->bgColor = ImGui::ColorConvertFloat4ToU32(bc);
+            if (ImGui::IsItemActivated()) a.pushUndo();
+        }
+        ImGui::Separator();
+    }
 
     ImGui::Text("Start (timeline)");
     ImGui::SetNextItemWidth(-1);
@@ -176,11 +226,36 @@ void RenderProperties(App& a) {
     if (ImGui::IsItemActivated()) a.pushUndo();
     if (ImGui::IsItemEdited()) a.dirtyAudio = true;
 
-    if (c->media && c->media->isVideoOrImage()) {
+    if (!c->isText && c->media && c->media->isVideoOrImage()) {
         ImGui::Text("Opacity  %.0f%%", c->opacity * 100.0);
         ImGui::SetNextItemWidth(-1);
         ImGui::SliderFloat("##op", (float*)&c->opacity, 0.0f, 1.0f, "%.2f");
         if (ImGui::IsItemActivated()) a.pushUndo();
+    }
+    if (c->isText) {
+        ImGui::Text("Opacity  %.0f%%", c->opacity * 100.0);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::SliderFloat("##op", (float*)&c->opacity, 0.0f, 1.0f, "%.2f");
+        if (ImGui::IsItemActivated()) a.pushUndo();
+    }
+
+    // --- Transitions (Cross Dissolve) ---
+    ImGui::Separator();
+    ImGui::TextDisabled("Transitions");
+    ImGui::Text("Fade In  %.2fs", c->transitionIn);
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderFloat("##tin", (float*)&c->transitionIn, 0.0f, 5.0f, "%.2f")) {
+        if (ImGui::IsItemActivated()) a.pushUndo();
+    }
+    ImGui::Text("Fade Out  %.2fs", c->transitionOut);
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderFloat("##tout", (float*)&c->transitionOut, 0.0f, 5.0f, "%.2f")) {
+        if (ImGui::IsItemActivated()) a.pushUndo();
+    }
+    if (ImGui::Button("Cross Dissolve (0.5s)", ImVec2(-1, 0))) {
+        a.pushUndo();
+        c->transitionIn = 0.5;
+        c->transitionOut = 0.5;
     }
 
     ImGui::Separator();
@@ -203,53 +278,167 @@ void RenderPreview(App& a) {
     avail.y -= 42;  // transport row
     if (avail.y < 40) avail.y = 40;
 
-    // Clip to preview: topmost visible video track (index 0 is top)
-    Clip* pick = nullptr;
-    Track* pickTrack = nullptr;
-    {
-        double t = a.playhead;
-        for (size_t i = 0; i < a.project.tracks.size(); ++i) {
-            Track& trk = a.project.tracks[i];
-            if (trk.type != TrackType::Video || trk.hidden) continue;
-            Clip* found = nullptr;
-            for (Clip& cc : trk.clips) {
-                if (cc.media && cc.media->isVideoOrImage() && !cc.missing && t >= cc.start &&
-                    t < cc.start + cc.duration)
-                    found = &cc;  // last covering clip wins inside a track
-            }
-            if (found) {
-                pick = found;
-                pickTrack = &trk;
-                break;  // topmost track wins
-            }
+    // Collect all visible clips at the playhead (for cross-dissolve support).
+    // We walk video tracks from BOTTOM to TOP so that higher tracks composite on top.
+    // Within each track, the last covering clip wins (existing behavior).
+    struct VisibleClip {
+        Clip* clip;
+        Track* track;
+        float effectiveOpacity;  // includes transition ramp
+    };
+    std::vector<VisibleClip> visible;
+    std::vector<VisibleClip> textOverlays;  // text clips rendered on top
+
+    double t = a.playhead;
+    for (int i = (int)a.project.tracks.size() - 1; i >= 0; --i) {
+        Track& trk = a.project.tracks[i];
+        if (trk.type != TrackType::Video || trk.hidden) continue;
+        Clip* found = nullptr;
+        for (Clip& cc : trk.clips) {
+            bool ok = false;
+            if (cc.isText) ok = (t >= cc.start && t < cc.start + cc.duration);
+            else if (cc.media && cc.media->isVideoOrImage() && !cc.missing)
+                ok = (t >= cc.start && t < cc.start + cc.duration);
+            if (ok) found = &cc;
+        }
+        if (!found) continue;
+
+        // Compute effective opacity with transition ramps
+        float effOp = (float)found->opacity;
+        double localT = t - found->start;  // time since clip start
+        if (found->transitionIn > 0.0 && localT < found->transitionIn) {
+            effOp *= (float)(localT / found->transitionIn);
+        }
+        double timeToEnd = found->duration - localT;
+        if (found->transitionOut > 0.0 && timeToEnd < found->transitionOut) {
+            effOp *= (float)(timeToEnd / found->transitionOut);
+        }
+        effOp = std::max(0.0f, std::min(1.0f, effOp));
+
+        if (found->isText) {
+            textOverlays.push_back({found, &trk, effOp});
+        } else if (found->media) {
+            visible.push_back({found, &trk, effOp});
         }
     }
+
+    // Pick the topmost non-text clip for the caption
+    Clip* pick = visible.empty() ? nullptr : visible[0].clip;
+    Track* pickTrack = visible.empty() ? nullptr : visible[0].track;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     dl->AddRectFilled(p0, ImVec2(p0.x + avail.x, p0.y + avail.y), IM_COL32(5, 6, 9, 255));
 
-    if (pick && pick->media) {
-        double srcT = pick->inPoint + (a.playhead - pick->start);
-        unsigned tex = GetMediaTexture(*pick->media, srcT);
-        int mw = pick->media->width ? pick->media->width : 640;
-        int mh = pick->media->height ? pick->media->height : 360;
+    // Render visible video/image clips with transition opacity (cross-dissolve)
+    // visible is ordered bottom-to-top track, so render in that order
+    for (int i = (int)visible.size() - 1; i >= 0; --i) {
+        VisibleClip& vc = visible[i];
+        Clip* c = vc.clip;
+        if (!c || !c->media) continue;
+
+        double srcT = c->inPoint + (a.playhead - c->start);
+        unsigned tex = GetMediaTexture(*c->media, srcT);
+        int mw = c->media->width ? c->media->width : 640;
+        int mh = c->media->height ? c->media->height : 360;
         if (tex != 0) {
             float scale = std::min(avail.x / (float)mw, avail.y / (float)mh);
             scale = std::min(scale, 4.0f);
             float w = mw * scale, h = mh * scale;
-            ImVec2 c(p0.x + (avail.x - w) * 0.5f, p0.y + (avail.y - h) * 0.5f);
-            dl->AddImage(static_cast<ImTextureID>((intptr_t)tex), c, ImVec2(c.x + w, c.y + h));
+            ImVec2 c2(p0.x + (avail.x - w) * 0.5f, p0.y + (avail.y - h) * 0.5f);
+
+            // Use push/pop texture ID for alpha-blended rendering
+            // ImGui's AddImage doesn't support alpha directly, but we can modulate
+            // by drawing a semi-transparent black rect over for fade effects.
+            // For a true cross-dissolve, we'd need shader support. 
+            // Simple approach: draw image, then overlay with black at (1-alpha)
+            dl->AddImage(static_cast<ImTextureID>((intptr_t)tex), c2, ImVec2(c2.x + w, c2.y + h));
+
+            // Apply transition opacity by darkening
+            if (vc.effectiveOpacity < 1.0f) {
+                float darken = 1.0f - vc.effectiveOpacity;
+                ImU32 col = IM_COL32(5, 6, 9, (int)(darken * 255));
+                dl->AddRectFilled(c2, ImVec2(c2.x + w, c2.y + h), col);
+            }
         }
+    }
+
+    // Render text overlays on top of video
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImFont* uiFont = atlas->Fonts.Size > 0 ? atlas->Fonts[0] : ImGui::GetFont();
+    ImFont* medFont = atlas->Fonts.Size > 2 ? atlas->Fonts[2] : uiFont;
+    ImFont* largeFont = atlas->Fonts.Size > 1 ? atlas->Fonts[1] : uiFont;
+    for (auto& vt : textOverlays) {
+        Clip* c = vt.clip;
+        if (c->text.empty()) continue;
+
+        // Select best font for the requested size (downscaling looks crisp)
+        ImFont* font = uiFont;
+        if (c->fontSize >= 72.0f && largeFont) font = largeFont;
+        else if (c->fontSize >= 32.0f && medFont) font = medFont;
+
+        // Compute text position within the preview area
+        ImVec2 textSize = font->CalcTextSizeA(c->fontSize, FLT_MAX, 0, c->text.c_str());
+        float padX = 20.0f, padY = 12.0f;
+
+        // Background dimensions
+        float bgW = textSize.x + padX * 2;
+        float bgH = textSize.y + padY * 2;
+
+        // Position based on textPos
+        ImVec2 bgPos;
+        float margin = 20.0f;
+        switch ((TextPosition)c->textPos) {
+            case TextPosition::Top:
+                bgPos.x = p0.x + (avail.x - bgW) * 0.5f;
+                bgPos.y = p0.y + margin;
+                break;
+            case TextPosition::Bottom:
+                bgPos.x = p0.x + (avail.x - bgW) * 0.5f;
+                bgPos.y = p0.y + avail.y - bgH - margin;
+                break;
+            case TextPosition::TopLeft:
+                bgPos.x = p0.x + margin;
+                bgPos.y = p0.y + margin;
+                break;
+            case TextPosition::BottomLeft:
+                bgPos.x = p0.x + margin;
+                bgPos.y = p0.y + avail.y - bgH - margin;
+                break;
+            case TextPosition::Center:
+            default:
+                bgPos.x = p0.x + (avail.x - bgW) * 0.5f;
+                bgPos.y = p0.y + (avail.y - bgH) * 0.5f;
+                break;
+        }
+
+        // Draw background (with alpha)
+        unsigned int bg = c->bgColor;
+        if ((bg & 0xFF) > 0) {  // has alpha
+            float alpha = (float)(bg & 0xFF) / 255.0f * vt.effectiveOpacity;
+            ImU32 bgCol = (bg & 0xFFFFFF00) | (unsigned int)(alpha * 255);
+            dl->AddRectFilled(bgPos, ImVec2(bgPos.x + bgW, bgPos.y + bgH), bgCol, 6.0f);
+        }
+
+        // Draw text (with transition opacity applied to alpha)
+        ImVec2 textPos(bgPos.x + padX, bgPos.y + padY);
+        unsigned int tc = c->textColor;
+        float textAlpha = (float)(tc & 0xFF) / 255.0f * vt.effectiveOpacity;
+        ImU32 textCol = (tc & 0xFFFFFF00) | (unsigned int)(textAlpha * 255);
+        dl->AddText(font, c->fontSize, textPos, textCol, c->text.c_str());
+    }
+
+    if (pick && pick->media) {
         char cap[512];
-        std::snprintf(cap, sizeof(cap), "%s   %dx%d   %s", pick->media->name.c_str(), mw, mh,
+        std::snprintf(cap, sizeof(cap), "%s   %dx%d   %s", pick->media->name.c_str(),
+                      pick->media->width, pick->media->height,
                       pickTrack ? pickTrack->name.c_str() : "");
         dl->AddRectFilled(ImVec2(p0.x + 8, p0.y + avail.y - 30),
                           ImVec2(p0.x + 14 + ImGui::CalcTextSize(cap).x + 14,
                                  p0.y + avail.y - 8),
                           IM_COL32(0, 0, 0, 140), 4.0f);
         dl->AddText(ImVec2(p0.x + 15, p0.y + avail.y - 25), IM_COL32(226, 232, 240, 230), cap);
-    } else {
+    } else if (textOverlays.empty()) {
         const char* msg = "No preview at the playhead";
         const char* msg2 = "Import media, then double-click it in the pool to add it";
         ImVec2 ts = ImGui::CalcTextSize(msg);
@@ -261,9 +450,23 @@ void RenderPreview(App& a) {
     }
 
     {
-        char tc[64];
-        std::snprintf(tc, sizeof(tc), "%s", TimecodeString(a.playhead, a.project.fps).c_str());
-        dl->AddText(ImVec2(p0.x + 12, p0.y + 10), IM_COL32(96, 165, 250, 255), tc);
+        char tc2[64];
+        std::snprintf(tc2, sizeof(tc2), "%s", TimecodeString(a.playhead, a.project.fps).c_str());
+        dl->AddText(ImVec2(p0.x + 12, p0.y + 10), IM_COL32(96, 165, 250, 255), tc2);
+    }
+
+    // Tool indicator
+    {
+        const char* toolName = "Select";
+        switch (a.activeTool) {
+            case Tool::Razor: toolName = "Razor"; break;
+            case Tool::Trim: toolName = "Trim"; break;
+            case Tool::Text: toolName = "Text"; break;
+            default: break;
+        }
+        char ti[64];
+        std::snprintf(ti, sizeof(ti), "Tool: %s", toolName);
+        dl->AddText(ImVec2(p0.x + 12, p0.y + 30), IM_COL32(234, 179, 8, 255), ti);
     }
 
     ImGui::Dummy(avail);
