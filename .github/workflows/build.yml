@@ -52,10 +52,13 @@ jobs:
         run: |
           if (-not (Test-Path deps)) { New-Item -ItemType Directory -Force -Path deps | Out-Null }
           if (-not (Test-Path deps/ffmpeg)) {
+            # Clean up any partial extractions from previous runs
+            Get-ChildItem deps -Directory -Filter "ffmpeg-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+            if (Test-Path deps/ffmpeg.zip) { Remove-Item deps/ffmpeg.zip -Force }
+
             # Try multiple FFmpeg sources for resilience
             $urls = @(
-              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip",
-              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
+              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
             )
             $downloaded = $false
             foreach ($url in $urls) {
@@ -72,13 +75,27 @@ jobs:
             if (-not $downloaded) {
               throw "FFmpeg download failed from all sources"
             }
+            # Extract
             tar -C deps -xf deps/ffmpeg.zip
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg extraction (tar) failed" }
+
+            # Find and rename the extracted directory
             $ffmpegDir = Get-ChildItem deps -Directory | Where-Object Name -like "ffmpeg-*" | Select-Object -First 1
-            if ($ffmpegDir) {
-              Rename-Item $ffmpegDir.FullName deps/ffmpeg
-            } else {
+            if (-not $ffmpegDir) {
+              # List what's in deps for debugging
+              Write-Host "Contents of deps/:"
+              Get-ChildItem deps -Recurse -Depth 1 | ForEach-Object { Write-Host "  $_" }
               throw "FFmpeg extraction failed - no ffmpeg-* directory found"
             }
+            Write-Host "Found FFmpeg directory: $($ffmpegDir.FullName)"
+            if (Test-Path deps/ffmpeg) { Remove-Item deps/ffmpeg -Recurse -Force }
+            Move-Item $ffmpegDir.FullName deps/ffmpeg
+            Write-Host "FFmpeg moved to deps/ffmpeg"
+            # Verify
+            if (-not (Test-Path deps/ffmpeg/bin) -and -not (Test-Path deps/ffmpeg/lib)) {
+              throw "FFmpeg directory structure invalid"
+            }
+            Write-Host "FFmpeg ready at deps/ffmpeg"
           }
 
       - name: Configure
