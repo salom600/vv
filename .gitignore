@@ -1,5 +1,30 @@
+# Build artifacts
+build/
+*.exe
+*.app
+
+# Qt files
+*.moc
+*.rcc
+*.ui
+Makefile*
+
+# IDE files
+.vscode/
+.idea/
+*.pro.user
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Node (existing)
 node_modules/
 .next/
 dist/
-build/
-*.log
