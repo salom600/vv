@@ -9,6 +9,9 @@ on:
 
 permissions:
   contents: write
+  actions: read
+  checks: read
+  issues: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -80,6 +83,17 @@ jobs:
           name: vv-editor-windows-x64
           path: vv-editor-windows-x64.zip
           if-no-files-found: error
+          retention-days: 90
+
+      - name: Report status
+        if: always()
+        shell: pwsh
+        run: |
+          $status = "${{ job.status }}"
+          Write-Host "Build status: $status"
+          if ($status -ne "success") {
+            Write-Host "::warning::Windows build failed - auto-repair workflow will analyze"
+          }
 
   build-linux:
     name: Linux x64 (GCC)
@@ -115,6 +129,15 @@ jobs:
           name: vv-editor-linux-x64
           path: vv-editor-linux-x64.tar.gz
           if-no-files-found: error
+          retention-days: 90
+
+      - name: Report status
+        if: always()
+        run: |
+          echo "Build status: ${{ job.status }}"
+          if [ "${{ job.status }}" != "success" ]; then
+            echo "::warning::Linux build failed - auto-repair workflow will analyze"
+          fi
 
   release:
     name: Continuous release
@@ -142,4 +165,33 @@ jobs:
           gh release create continuous pkg/*.zip pkg/*.tar.gz \
             --target "$GITHUB_SHA" \
             --title "Continuous Build" \
-            --notes "Automated build from commit $GITHUB_SHA. Windows: unzip and run vv-edit.exe. Linux: extract and run ./vv-edit (requires SDL2/FFmpeg runtime libs installed)."
+            --notes "Automated build from commit $GITHUB_SHA.
+
+          ## New Features (v1.1)
+          - **Razor/Cut Tool** (B): Click on any clip to split it at that point
+          - **Trim Tool** (T): Dedicated edge-trimming mode
+          - **Select/Move Tool** (V): Default move and trim behavior
+          - **Text/Type Tool** (Y): Add titles, speaker names, subtitles, annotations
+          - **Cross Dissolve Transitions**: Fade in/out with adjustable duration per clip
+          - **Enhanced Preview**: Multi-layer compositing with transition opacity
+          - **Keyboard Shortcuts**: V/B/T/Y for tool switching, S to split at playhead
+
+          Windows: unzip and run vv-edit.exe.
+          Linux: extract and run ./vv-edit (requires SDL2/FFmpeg runtime libs installed)."
+
+  notify:
+    name: Build status notification
+    needs: [build-windows, build-linux]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize build status
+        run: |
+          echo "=== Build Summary ==="
+          echo "Windows: ${{ needs.build-windows.result }}"
+          echo "Linux: ${{ needs.build-linux.result }}"
+          if [ "${{ needs.build-windows.result }}" != "success" ] || [ "${{ needs.build-linux.result }}" != "success" ]; then
+            echo "::warning::One or more builds failed - the auto-repair workflow will be triggered"
+          else
+            echo "::notice::All builds succeeded!"
+          fi

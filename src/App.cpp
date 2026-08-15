@@ -144,6 +144,76 @@ void App::duplicateClip(int clipId) {
     dirtyAudio = true;
 }
 
+// Razor tool: split a clip at the current playhead position
+void App::splitClipAtPlayhead(int clipId) {
+    splitClipAtTime(clipId, playhead);
+}
+
+// Razor tool: split a clip at an arbitrary time (seconds from timeline start)
+void App::splitClipAtTime(int clipId, double splitTime) {
+    int ti = -1;
+    Clip* src = project.findClip(clipId, &ti);
+    if (!src || ti < 0) return;
+    if (src->start >= splitTime || src->start + src->duration <= splitTime) return;
+    if (splitTime - src->start < 0.05 || src->start + src->duration - splitTime < 0.05) return;
+
+    pushUndo();
+    Clip left = *src;
+    Clip right = *src;
+    right.id = project.nextClipId++;
+
+    double splitDur = splitTime - src->start;
+    left.duration = splitDur;
+
+    right.start = splitTime;
+    right.duration = src->duration - splitDur;
+    if (!src->isText && src->media && src->media->kind != MediaKind::Image) {
+        right.inPoint = src->inPoint + splitDur;
+    }
+
+    // Replace src with left, append right
+    auto& clips = project.tracks[ti].clips;
+    for (size_t j = 0; j < clips.size(); ++j) {
+        if (clips[j].id == clipId) {
+            clips[j] = left;
+            break;
+        }
+    }
+    clips.push_back(right);
+    project.sortClips();
+    selClipId = right.id;
+    dirtyAudio = true;
+    notifyStatus("Clip split");
+}
+
+// Text tool: create a new text clip on a video track
+void App::addTextClip(double startTime, int trackIdx) {
+    if (trackIdx < 0 || trackIdx >= (int)project.tracks.size()) return;
+    Track& t = project.tracks[trackIdx];
+    if (t.type != TrackType::Video || t.locked) return;
+
+    pushUndo();
+    Clip c;
+    c.id = project.nextClipId++;
+    c.isText = true;
+    c.text = "Double-click to edit";
+    c.fontSize = 48.0f;
+    c.textColor = 0xFFFFFFFF;
+    c.bgColor = 0x00000000;
+    c.textPos = (int)TextPosition::Center;
+    c.start = std::max(0.0, startTime);
+    c.duration = 5.0;
+    c.opacity = 1.0;
+    c.transitionIn = 0.0;
+    c.transitionOut = 0.0;
+    t.clips.push_back(c);
+    project.sortClips();
+    selClipId = c.id;
+    selTrackId = t.id;
+    dirtyAudio = true;
+    notifyStatus("Text clip added");
+}
+
 Clip* App::selectedClip(int* trackIdx) { return project.findClip(selClipId, trackIdx); }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +325,14 @@ void App::render() {
             playhead = std::min(projectDuration() + 5.0, playhead + (io.KeyShift ? 1.0 : frame));
             if (playing) audio.play(playhead);
         }
+        // Tool selection shortcuts (V=Select, B=Razor/Blade, T=Trim, Y=Text)
+        if (ImGui::IsKeyPressed(ImGuiKey_V, false)) activeTool = Tool::Select;
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) activeTool = Tool::Razor;
+        if (ImGui::IsKeyPressed(ImGuiKey_T, false)) activeTool = Tool::Trim;
+        if (ImGui::IsKeyPressed(ImGuiKey_Y, false)) activeTool = Tool::Text;
+        // S = Split at playhead (Razor shortcut)
+        if (ImGui::IsKeyPressed(ImGuiKey_S, false) && selClipId >= 0)
+            splitClipAtPlayhead(selClipId);
     }
 
     // ---- fullscreen window ----

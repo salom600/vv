@@ -289,6 +289,18 @@ bool SaveProject(const Project& p, const std::string& path, std::string& err) {
             o += ", \"in\": " + Num(c.inPoint);
             o += ", \"volume\": " + Num(c.volume);
             o += ", \"opacity\": " + Num(c.opacity);
+            // Text clip fields
+            if (c.isText) {
+                o += ", \"isText\": true";
+                o += ", \"text\": "; EscapeTo(o, c.text);
+                o += ", \"fontSize\": " + Num(c.fontSize);
+                o += ", \"textColor\": " + std::to_string(c.textColor);
+                o += ", \"bgColor\": " + std::to_string(c.bgColor);
+                o += ", \"textPos\": " + std::to_string(c.textPos);
+            }
+            // Transition fields
+            o += ", \"transitionIn\": " + Num(c.transitionIn);
+            o += ", \"transitionOut\": " + Num(c.transitionOut);
             o += "}";
             if (ci + 1 < t.clips.size()) o += ",";
         }
@@ -386,8 +398,30 @@ bool LoadProject(Project& p, std::vector<std::shared_ptr<MediaFile>>& mediaPool,
                                 if (v->t == JValue::T::Num) c.volume = std::min(2.0, std::max(0.0, v->num));
                             if (const JValue* v = cv.find("opacity"))
                                 if (v->t == JValue::T::Num) c.opacity = std::min(1.0, std::max(0.0, v->num));
-                            if (c.mediaPath.empty()) continue;
-                            refs.push_back({c.mediaPath, nullptr});
+                            // Text clip fields
+                            if (const JValue* v = cv.find("isText"))
+                                if (v->t == JValue::T::Bool) c.isText = v->b;
+                            if (const JValue* v = cv.find("text"))
+                                if (v->t == JValue::T::Str) c.text = v->str;
+                            if (const JValue* v = cv.find("fontSize"))
+                                if (v->t == JValue::T::Num) c.fontSize = (float)std::min(512.0, std::max(8.0, v->num));
+                            if (const JValue* v = cv.find("textColor"))
+                                if (v->t == JValue::T::Num) c.textColor = (unsigned int)v->num;
+                            if (const JValue* v = cv.find("bgColor"))
+                                if (v->t == JValue::T::Num) c.bgColor = (unsigned int)v->num;
+                            if (const JValue* v = cv.find("textPos"))
+                                if (v->t == JValue::T::Num) c.textPos = (int)v->num;
+                            // Transition fields
+                            if (const JValue* v = cv.find("transitionIn"))
+                                if (v->t == JValue::T::Num) c.transitionIn = std::min(10.0, std::max(0.0, v->num));
+                            if (const JValue* v = cv.find("transitionOut"))
+                                if (v->t == JValue::T::Num) c.transitionOut = std::min(10.0, std::max(0.0, v->num));
+                            // Text clips don't need a media path
+                            if (!c.isText && c.mediaPath.empty()) continue;
+                            if (c.isText && c.text.empty() && c.mediaPath.empty()) c.text = "Text";
+                            // Only add media references for non-text clips with a path
+                            if (!c.isText && !c.mediaPath.empty())
+                                refs.push_back({c.mediaPath, nullptr});
                             t.clips.push_back(std::move(c));
                         }
                     }

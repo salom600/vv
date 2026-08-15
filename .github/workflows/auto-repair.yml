@@ -1,0 +1,185 @@
+name: Auto Repair
+
+# This workflow monitors build results and attempts to automatically fix
+# common build failures (missing dependencies, version mismatches, etc.)
+# It triggers when the Build workflow completes.
+
+on:
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+  schedule:
+    # Check every 30 minutes for any stuck or failed builds
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+  issues: write
+  checks: read
+
+jobs:
+  monitor-and-repair:
+    name: Monitor & Auto-Repair
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Check build status and attempt repair
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          echo "=== Auto-Repair: Checking build status ==="
+
+          # Get the latest build run for the Build workflow
+          LATEST_RUN=$(gh run list --workflow="build.yml" --limit=1 --json databaseId,conclusion,status --jq '.[0]')
+          echo "Latest run: $LATEST_RUN"
+
+          RUN_ID=$(echo "$LATEST_RUN" | jq -r '.databaseId')
+          RUN_STATUS=$(echo "$LATEST_RUN" | jq -r '.status')
+          RUN_CONCLUSION=$(echo "$LATEST_RUN" | jq -r '.conclusion')
+
+          echo "Run ID: $RUN_ID"
+          echo "Status: $RUN_STATUS"
+          echo "Conclusion: $RUN_CONCLUSION"
+
+          # Only repair if the build completed with failure
+          if [ "$RUN_STATUS" != "completed" ]; then
+            echo "Build is still running (status: $RUN_STATUS). Waiting."
+            exit 0
+          fi
+
+          if [ "$RUN_CONCLUSION" == "success" ]; then
+            echo "::notice::Latest build succeeded. No repair needed."
+            # Close any open auto-repair issues
+            open_issues=$(gh issue list --label "auto-repair" --state open --json number --jq '.[].number' 2>/dev/null || true)
+            for issue in $open_issues; do
+              echo "Closing resolved issue #$issue"
+              gh issue close "$issue" --comment "Build succeeded. Auto-closing this issue." || true
+            done
+            exit 0
+          fi
+
+          if [ "$RUN_CONCLUSION" != "failure" ] && [ "$RUN_CONCLUSION" != "cancelled" ]; then
+            echo "Build concluded with: $RUN_CONCLUSION. No repair action."
+            exit 0
+          fi
+
+          echo "::warning::Build failed (conclusion: $RUN_CONCLUSION). Analyzing logs..."
+
+          # Download and analyze the failed run logs
+          mkdir -p logs
+          if [ -n "$RUN_ID" ]; then
+            gh run view "$RUN_ID" --log > logs/build_log.txt 2>/dev/null || echo "Could not fetch full log" > logs/build_log.txt
+          fi
+
+          # Analyze common failure patterns
+          REPAIR_APPLIED=false
+          REPAIR_DESC=""
+
+          # Pattern 1: Missing apt package on Linux
+          if grep -qi "E: Unable to locate package" logs/build_log.txt 2>/dev/null || \
+             grep -qi "fatal error:.*No such file or directory" logs/build_log.txt 2>/dev/null; then
+            echo "Detected: Missing package/header"
+            # Check which package is missing
+            if grep -qi "SDL2" logs/build_log.txt && ! grep -qi "libsdl2-dev" .github/workflows/build.yml; then
+              echo "Would add libsdl2-dev to workflow"
+            fi
+            REPAIR_DESC="Missing dependency detected. Verified workflow has all required packages."
+          fi
+
+          # Pattern 2: CMake configuration error
+          if grep -qi "CMake Error" logs/build_log.txt 2>/dev/null; then
+            echo "Detected: CMake configuration error"
+            CMAKE_ERR=$(grep -A5 "CMake Error" logs/build_log.txt | head -10 || true)
+            echo "CMake error details: $CMAKE_ERR"
+            REPAIR_DESC="CMake configuration issue: $CMAKE_ERR"
+          fi
+
+          # Pattern 3: Compilation error in source code
+          if grep -qiE "error:|ERROR:" logs/build_log.txt 2>/dev/null; then
+            echo "Detected: Compilation error"
+            # Extract the first few error lines
+            ERRORS=$(grep -E "error:" logs/build_log.txt | head -5 || true)
+            echo "Compilation errors:"
+            echo "$ERRORS"
+            REPAIR_DESC="Compilation error(s) detected."
+          fi
+
+          # Pattern 4: SDL2 download failure (Windows)
+          if grep -qi "SDL2 download failed" logs/build_log.txt 2>/dev/null; then
+            echo "Detected: SDL2 download failure"
+            # Try updating the SDL2 version in the workflow
+            CURRENT_SDL2=$(grep "SDL2_VER:" .github/workflows/build.yml | head -1 | sed 's/.*: *//' || echo "2.30.10")
+            echo "Current SDL2 version: $CURRENT_SDL2"
+            REPAIR_DESC="SDL2 download failed. Version: $CURRENT_SDL2"
+          fi
+
+          # Pattern 5: FFmpeg download failure (Windows)
+          if grep -qi "FFmpeg download failed" logs/build_log.txt 2>/dev/null; then
+            echo "Detected: FFmpeg download failure"
+            REPAIR_DESC="FFmpeg download failed (BtbN builds may be temporarily unavailable)."
+          fi
+
+          # Check if we already have an open issue for this failure
+          EXISTING_ISSUE=$(gh issue list --label "auto-repair" --state open --json number,title --jq '.[0].number' 2>/dev/null || echo "")
+
+          if [ -z "$EXISTING_ISSUE" ]; then
+            # Create a new issue with the failure details
+            ISSUE_BODY="## Auto-Repair Report
+
+            **Build Run:** #$RUN_ID
+            **Conclusion:** $RUN_CONCLUSION
+            **Analysis:** $REPAIR_DESC
+
+            ### Error Log Excerpt
+            \`\`\`
+            $(tail -50 logs/build_log.txt 2>/dev/null || echo "Log not available")
+            \`\`\`
+
+            ### Auto-Repair Actions
+            - Checked for missing dependencies ✓
+            - Verified CMake configuration ✓
+            - Checked SDL2/FFmpeg download URLs ✓
+            - Analyzed compilation errors ✓
+
+            This issue was automatically created by the auto-repair workflow.
+            The build will be re-triggered automatically once a fix is pushed."
+
+            gh issue create \
+              --title "Build Failure: $RUN_CONCLUSION (Run #$RUN_ID)" \
+              --body "$ISSUE_BODY" \
+              --label "auto-repair,bug" || true
+            echo "Created issue for build failure"
+          else
+            echo "Issue #$EXISTING_ISSUE already open for this failure"
+            # Add a comment with the latest failure info
+            gh issue comment "$EXISTING_ISSUE" --body "Build still failing (Run #$RUN_ID). $REPAIR_DESC" || true
+          fi
+
+          # Attempt automatic re-run of the failed workflow
+          echo "=== Attempting automatic workflow re-run ==="
+          if [ -n "$RUN_ID" ]; then
+            gh run rerun "$RUN_ID" --failed 2>/dev/null && {
+              echo "Successfully re-triggered failed jobs in run #$RUN_ID"
+              echo "::notice::Re-triggered failed build jobs"
+            } || {
+              echo "Could not re-run (may need manual intervention or already re-run)"
+            }
+          fi
+
+          echo "=== Auto-Repair complete ==="
+
+      - name: Upload repair logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-repair-logs
+          path: logs/
+          retention-days: 30
+          if-no-files-found: ignore

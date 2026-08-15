@@ -28,6 +28,7 @@ ImU32 ScaleColor(ImU32 c, float s) {
 
 ImU32 ClipBaseColor(const Clip& c) {
     if (c.missing) return IM_COL32(120, 40, 40, 255);
+    if (c.isText) return IM_COL32(234, 179, 8, 255);  // amber/gold for text clips
     if (!c.media) return IM_COL32(70, 70, 70, 255);
     switch (c.media->kind) {
         case MediaKind::Video: return IM_COL32(37, 99, 235, 255);
@@ -92,7 +93,14 @@ void MoveClipToTrack(App& a, int clipId, int targetIdx) {
     }
     if (!found || curIdx == targetIdx) return;
     if (targetIdx < 0 || targetIdx >= (int)p.tracks.size()) return;
-    if (!p.tracks[targetIdx].acceptsMedia(clip.media)) return;
+    // Text clips can move to any unlocked video track; other clips use acceptsMedia
+    bool canMove = false;
+    if (clip.isText) {
+        canMove = p.tracks[targetIdx].type == TrackType::Video && !p.tracks[targetIdx].locked;
+    } else {
+        canMove = p.tracks[targetIdx].acceptsMedia(clip.media);
+    }
+    if (!canMove) return;
 
     p.tracks[curIdx].clips.erase(p.tracks[curIdx].clips.begin() + curPos);
     p.tracks[targetIdx].clips.push_back(clip);
@@ -178,6 +186,25 @@ void RenderTimeline(App& a) {
 
     // ---------------- toolbar ----------------
     {
+        // Tool selection buttons (Select / Razor / Trim / Text)
+        auto ToolBtn = [&a](const char* label, Tool tool, const char* tooltip, const char* shortcut) {
+            bool active = (a.activeTool == tool);
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(59, 130, 246, 255));
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+            }
+            if (ImGui::SmallButton(label)) a.activeTool = tool;
+            if (active) ImGui::PopStyleColor(2);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s (%s)", tooltip, shortcut);
+            ImGui::SameLine();
+        };
+        ToolBtn(" Select ", Tool::Select, "Move and select clips", "V");
+        ToolBtn(" Razor ", Tool::Razor, "Click on a clip to split it", "B");
+        ToolBtn(" Trim ", Tool::Trim, "Trim clip edges", "T");
+        ToolBtn(" Text ", Tool::Text, "Click on a video track to add text", "Y");
+
+        ImGui::Dummy(ImVec2(4, 1));
+        ImGui::SameLine();
         if (ImGui::Button("+ Video")) {
             a.pushUndo();
             p.addTrack(TrackType::Video);
@@ -391,13 +418,25 @@ void RenderTimeline(App& a) {
         }
 
         // base click-catcher: click empty space = deselect + move playhead
+        // (or create text clip when Text tool is active)
         ImGui::SetCursorScreenPos(p0);
         ImGui::InvisibleButton("lanebg", ImVec2(laneW, bodyH), ImGuiButtonFlags_MouseButtonLeft);
         if (ImGui::IsItemActivated()) {
-            a.selClipId = -1;
             double t = (ImGui::GetIO().MousePos.x - p0.x + a.scrollX) / a.pps;
-            a.playhead = std::max(0.0, t);
-            if (a.playing) a.audio.play(a.playhead);
+            if (a.activeTool == Tool::Text) {
+                // Text tool: create a text clip on the clicked video track
+                int targetTrack = (int)std::floor((ImGui::GetIO().MousePos.y - p0.y + a.scrollY) / kTrackH);
+                if (targetTrack >= 0 && targetTrack < (int)p.tracks.size() &&
+                    p.tracks[targetTrack].type == TrackType::Video && !p.tracks[targetTrack].locked) {
+                    a.addTextClip(t, targetTrack);
+                } else {
+                    a.notifyStatus("Text clips require an unlocked video track");
+                }
+            } else {
+                a.selClipId = -1;
+                a.playhead = std::max(0.0, t);
+                if (a.playing) a.audio.play(a.playhead);
+            }
         }
 
         // ---- active drag handling (before widgets, applies to grabbed clip) ----
@@ -410,20 +449,29 @@ void RenderTimeline(App& a) {
             if (c && home) {
                 double mediaDur = (c->media && c->media->duration > 0) ? c->media->duration : 3600.0;
                 bool isImage = c->media && c->media->kind == MediaKind::Image;
+                // Text clips behave like images for trimming (no inPoint adjustment)
+                bool treatAsImage = isImage || c->isText;
                 if (g_drag.mode == DragMode::Move) {
                     double ns = std::max(0.0, t - g_drag.grabOff);
                     ns = SnapTime(a, ns, c->duration, false, c->id);
                     c->start = ns;
                     int target = (int)std::floor((io.MousePos.y - p0.y + a.scrollY) / kTrackH);
                     if (target >= 0 && target < (int)p.tracks.size() && target != ti) {
-                        if (p.tracks[target].acceptsMedia(c->media)) {
+                        // Text clips can move to any unlocked video track
+                        bool canMove = false;
+                        if (c->isText) {
+                            canMove = p.tracks[target].type == TrackType::Video && !p.tracks[target].locked;
+                        } else {
+                            canMove = p.tracks[target].acceptsMedia(c->media);
+                        }
+                        if (canMove) {
                             MoveClipToTrack(a, c->id, target);
                         }
                     }
                 } else if (g_drag.mode == DragMode::TrimIn) {
                     double ns = SnapTime(a, t, 0, false, c->id);
                     double delta = ns - g_drag.origStart;
-                    if (isImage) {
+                    if (treatAsImage) {
                         c->start = std::max(0.0, ns);
                         c->duration = std::max(kMinDur, g_drag.origDur + (g_drag.origStart - c->start));
                     } else {
@@ -435,7 +483,7 @@ void RenderTimeline(App& a) {
                     }
                 } else if (g_drag.mode == DragMode::TrimOut) {
                     double ne = SnapTime(a, t, 0, true, c->id);
-                    double maxDur = isImage ? 3600.0 : std::max(kMinDur, mediaDur - c->inPoint);
+                    double maxDur = treatAsImage ? 3600.0 : std::max(kMinDur, mediaDur - c->inPoint);
                     c->duration = std::min(maxDur, std::max(kMinDur, ne - c->start));
                 }
                 a.dirtyAudio = true;
@@ -467,22 +515,46 @@ void RenderTimeline(App& a) {
                 bool hov = ImGui::IsItemHovered();
                 bool act = ImGui::IsItemActivated();
                 bool active = ImGui::IsItemActive();
+                (void)active;
                 if (act) {
-                    a.pushUndo();
-                    a.selClipId = c.id;
-                    a.selTrackId = tr.id;
                     ImGuiIO& io = ImGui::GetIO();
                     float mx = io.MousePos.x - x;
-                    g_drag.clipId = c.id;
-                    g_drag.origStart = c.start;
-                    g_drag.origDur = c.duration;
-                    g_drag.origIn = c.inPoint;
-                    g_drag.origTrack = (int)i;
-                    if (mx < 8.0f) g_drag.mode = DragMode::TrimIn;
-                    else if (mx > w - 8.0f) g_drag.mode = DragMode::TrimOut;
-                    else {
-                        g_drag.mode = DragMode::Move;
-                        g_drag.grabOff = (io.MousePos.x - p0.x + a.scrollX) / a.pps - c.start;
+                    double clickTime = (io.MousePos.x - p0.x + a.scrollX) / a.pps;
+
+                    if (a.activeTool == Tool::Razor) {
+                        // Razor: split clip at click position
+                        a.selClipId = c.id;
+                        a.selTrackId = tr.id;
+                        a.splitClipAtTime(c.id, clickTime);
+                    } else if (a.activeTool == Tool::Trim) {
+                        // Trim: only allow edge trimming, no move
+                        a.pushUndo();
+                        a.selClipId = c.id;
+                        a.selTrackId = tr.id;
+                        g_drag.clipId = c.id;
+                        g_drag.origStart = c.start;
+                        g_drag.origDur = c.duration;
+                        g_drag.origIn = c.inPoint;
+                        g_drag.origTrack = (int)i;
+                        if (mx < 12.0f) g_drag.mode = DragMode::TrimIn;
+                        else if (mx > w - 12.0f) g_drag.mode = DragMode::TrimOut;
+                        else g_drag.mode = DragMode::None;  // no move in trim mode
+                    } else {
+                        // Select tool: existing behavior (move + trim)
+                        a.pushUndo();
+                        a.selClipId = c.id;
+                        a.selTrackId = tr.id;
+                        g_drag.clipId = c.id;
+                        g_drag.origStart = c.start;
+                        g_drag.origDur = c.duration;
+                        g_drag.origIn = c.inPoint;
+                        g_drag.origTrack = (int)i;
+                        if (mx < 8.0f) g_drag.mode = DragMode::TrimIn;
+                        else if (mx > w - 8.0f) g_drag.mode = DragMode::TrimOut;
+                        else {
+                            g_drag.mode = DragMode::Move;
+                            g_drag.grabOff = (io.MousePos.x - p0.x + a.scrollX) / a.pps - c.start;
+                        }
                     }
                 }
                 if (ImGui::IsItemClicked(1)) {
@@ -527,14 +599,37 @@ void RenderTimeline(App& a) {
                 }
 
                 // labels
-                const char* nm = c.media ? c.media->name.c_str() : c.mediaPath.c_str();
+                std::string labelStr;
+                if (c.isText) {
+                    labelStr = "T: " + c.text;
+                    if (labelStr.size() > 40) labelStr = labelStr.substr(0, 37) + "...";
+                } else {
+                    labelStr = c.media ? c.media->name : c.mediaPath;
+                }
+                const char* nm = labelStr.c_str();
                 if (w > 34) {
                     ImGui::PushClipRect(ImVec2(x + 2, y), ImVec2(x + w - 2, y + kTrackH), true);
                     dl->AddText(ImVec2(x + 6, y + 14), IM_COL32(240, 245, 252, 235), nm);
-                    char sub[48];
-                    std::snprintf(sub, sizeof(sub), "%.2fs", c.duration);
+                    char sub[64];
+                    if (c.transitionIn > 0.0 || c.transitionOut > 0.0)
+                        std::snprintf(sub, sizeof(sub), "%.1fs  fade:%.1f/%.1f", c.duration,
+                                      c.transitionIn, c.transitionOut);
+                    else
+                        std::snprintf(sub, sizeof(sub), "%.2fs", c.duration);
                     dl->AddText(ImVec2(x + 6, y + kTrackH - 18), IM_COL32(200, 210, 225, 170), sub);
                     ImGui::PopClipRect();
+                }
+
+                // Transition indicators (small triangles at clip edges)
+                if (c.transitionIn > 0.0 && w > 8) {
+                    float tiW = std::min((float)(c.transitionIn * a.pps), w * 0.3f);
+                    dl->AddRectFilled(ImVec2(x + 1, y + 3), ImVec2(x + 1 + tiW, y + kTrackH - 3),
+                                      IM_COL32(96, 165, 250, 80), 3.0f, ImDrawFlags_RoundCornersLeft);
+                }
+                if (c.transitionOut > 0.0 && w > 8) {
+                    float toW = std::min((float)(c.transitionOut * a.pps), w * 0.3f);
+                    dl->AddRectFilled(ImVec2(x + w - 1 - toW, y + 3), ImVec2(x + w - 1, y + kTrackH - 3),
+                                      IM_COL32(96, 165, 250, 80), 3.0f, ImDrawFlags_RoundCornersRight);
                 }
 
                 if (a.selClipId == c.id) {
@@ -556,8 +651,15 @@ void RenderTimeline(App& a) {
 
         // clip context menu
         if (ImGui::BeginPopup("clipmenu")) {
+            if (ImGui::MenuItem("Split at Playhead", "S")) a.splitClipAtPlayhead(a.selClipId);
             if (ImGui::MenuItem("Duplicate", "Ctrl+D")) a.duplicateClip(a.selClipId);
             if (ImGui::MenuItem("Delete", "Del")) a.deleteClip(a.selClipId);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Add Cross Dissolve", nullptr)) {
+                a.pushUndo();
+                Clip* cc = p.findClip(a.selClipId);
+                if (cc) { cc->transitionIn = 0.5; cc->transitionOut = 0.5; }
+            }
             ImGui::EndPopup();
         }
 

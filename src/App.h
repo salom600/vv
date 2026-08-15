@@ -9,6 +9,9 @@
 #include "Media.h"
 #include "Project.h"
 
+// Editor tools for timeline interaction
+enum class Tool { Select = 0, Razor = 1, Trim = 2, Text = 3 };
+
 struct App {
     Project project;
     std::vector<std::shared_ptr<MediaFile>> media;  // media pool
@@ -23,6 +26,9 @@ struct App {
     bool playing = false;
     float masterVolume = 1.0f;
     bool dirtyAudio = true;  // sources need rebuild
+
+    // Active editing tool (Select / Razor / Trim / Text)
+    Tool activeTool = Tool::Select;
 
     // Undo/redo (snapshots of the track tree)
     std::vector<std::vector<Track>> undoStack, redoStack;
@@ -55,6 +61,9 @@ struct App {
     void insertMediaAtPlayhead(const std::shared_ptr<MediaFile>& m);
     void deleteClip(int clipId);
     void duplicateClip(int clipId);
+    void splitClipAtPlayhead(int clipId);  // Razor: split clip at current playhead
+    void splitClipAtTime(int clipId, double splitTime);  // Razor: split at arbitrary time
+    void addTextClip(double startTime, int trackIdx);  // Text tool: create text clip
     Clip* selectedClip(int* trackIdx = nullptr);
     void notifyStatus(const std::string& msg);
 

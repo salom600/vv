@@ -57,6 +57,7 @@ int main(int argc, char** argv) {
     io.IniFilename = nullptr;  // no imgui.ini litter
 
     // Prefer the bundled font next to the executable, fall back to the default.
+    // Load at UI size (17px) and text-overlay size (96px) for crisp large text.
     {
         std::string base = SDL_GetBasePath() ? SDL_GetBasePath() : "";
         std::string font = base + "assets/fonts/Roboto-Medium.ttf";
@@ -64,7 +65,15 @@ int main(int argc, char** argv) {
         FILE* f = std::fopen(font.c_str(), "rb");
         if (f) {
             std::fclose(f);
+            // Main UI font
             ok = io.Fonts->AddFontFromFileTTF(font.c_str(), 17.0f) != nullptr;
+            // Large font for text clip overlays (96px for crisp rendering at various sizes)
+            ImFontConfig cfg;
+            cfg.OversampleH = 4;
+            cfg.OversampleV = 2;
+            io.Fonts->AddFontFromFileTTF(font.c_str(), 96.0f, &cfg);
+            // Medium font for subtitle-style text
+            io.Fonts->AddFontFromFileTTF(font.c_str(), 48.0f, &cfg);
         }
         if (!ok) io.Fonts->AddFontDefault();
     }
